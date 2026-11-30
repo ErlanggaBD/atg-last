@@ -1,0 +1,16 @@
+node_modules/
+build/
+dist/
+release/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Binary hasil compile harness firmware (tools/firmware-test/run.sh)
+tools/firmware-test/.build/
+
+# Catatan sesi kerja — lokal saja, tidak pernah di-commit. Berisi catatan
+# internal yang tidak perlu ikut ke README.
+sesi-atg-versi-*.md

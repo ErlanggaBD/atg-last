@@ -1,0 +1,151 @@
+--- backup-firmware-20261026-105307/README.md	2026-10-06 19:45:28.324833879 +0700
++++ Basic_Test_UDP/README.md	2026-10-26 12:22:58.911917597 +0700
+@@ -6,7 +6,7 @@
+ > Firmware ini adalah **turunan** dari `Basic_Test.ino` asli. File asli **tidak**
+ > dimodifikasi — semua eksperimen hanya dilakukan di file turunan ini.
+ 
+-Pasangan dengan aplikasi desktop: **ATG-6.0** (folder `ATG-6.0/`).
++Pasangan dengan aplikasi desktop: **ATG-6.1** (folder `ATG-6.1/`).
+ 
+ ---
+ 
+@@ -42,14 +42,33 @@
+ **±500 mm**: untuk target 10 m, A0 baru dianggap "di titik" sejak posisi 9,5 m.
+ Inilah penyebab motor terlihat berhenti kurang / lebih dari plat di lapangan.
+ 
+-Sekarang **acuan utama adalah jarak ROTASI**, yang dihitung dari jumlah langkah
+-step (resolusi 0,012 mm/langkah — jauh lebih halus dari toleransi), dan **sensor A0
+-hanya jadi konfirmasi kedua**. Konsekuensinya:
++Sejak **ATG-6.1**, **acuan berhenti adalah sensor A0** pada plat target. Motor
++berhenti **begitu A0 HIGH**, baik arah **naik** maupun **turun**. Rotasi hanya
++dipakai untuk menghitung posisi dan memberi tahu kapan target didekati/dilewati;
++rotasi **bukan** acuan berhenti. Tidak ada lagi batas jarak 30/60 cm. Konsekuensinya:
+ 
+ | Kondisi | Apa yang terjadi | Balasan firmware | Popup aplikasi |
+ |---|---|---|---|
+-| **1 — ideal** | Jarak rotasi sudah di dalam toleransi **dan** A0 HIGH di atas plat | `ARRIVE:OK;POS=…;TARGET=…;DELTA=…;SENDP=…` | Normal, tombol Simpan |
+-| **2 — gagal** | A0 tidak mengonfirmasi (plat terlewat / sensor mati / tekan di luar titik). Motor menelusuri sampai kelebihan toleransi lalu berhenti | `ARRIVE:OFF_POINT;POS=…;TARGET=…;DELTA=…;SENSOR=FAIL` | Peringatan **meleset X cm** + tiga pilihan |
++| **1 — ideal** | A0 HIGH di plat target (flag target, dalam ±80 mm, atau HIGH pertama setelah target terlewati 10 cm) | `ARRIVE:OK;POS=…;TARGET=…;DELTA=…;SENDP=…` | Normal, tombol Simpan |
++| **2 — gagal** | A0 tidak mengonfirmasi (plat hilang / sensor mati / tekan di luar titik). Motor terus merayap sampai **limit fisik A1** atau E-STOP, lalu berhenti | `ARRIVE:OFF_POINT;POS=…;TARGET=…;DELTA=…;SENSOR=FAIL` | Peringatan **meleset X cm** + tiga pilihan |
++
++### A0 HIGH adalah acuan berhenti (ATG-6.1)
++
++Motor **tidak menunggu A0 LOW**. Begitu A0 HIGH dianggap plat target, motor
++berhenti. Karena plat punya lebar fisik, tepi HIGH dari arah naik dan turun bisa
++berbeda sekitar selebar plat; itu konsekuensi langsung dari memakai sensor
++sebagai acuan, dan memang yang diminta operator. Firmware tidak lagi mencari
++tepi LOW.
++
++Kalau A0 HIGH baru muncul **setelah** titik rotasi target (offset plat ke depan),
++motor tetap merayap dan berhenti di HIGH pertama setelah target terlewati 10 cm.
++Tidak ada batas 60 cm: offset 70 cm pun tetap dicari. Kalau A0/plat benar-benar
++tidak ada, pengaman terakhir adalah **limit A1** di ujung rel atau E-STOP
++operator — bukan hitungan rotasi. Karena itu waktu pencarian bisa lebih panjang
++daripada versi lama; ini disengaja.
++
++Koreksi manual 1 mm (`@+1` / `@-1` dan tombol Geser Uji Diskriminasi) tetap
++memakai jarak yang diminta operator, tanpa mode pencarian plat.
+ 
+ Pada kondisi 2 operator punya **tiga pilihan**: mengisikan dan menyimpan
+ nilainya, memilih **Lewati Titik** supaya motor lanjut ke titik berikutnya, atau
+@@ -64,12 +83,17 @@
+ plat 5 m – 7 m **dilewati** di tengah perjalanan. A0 akan menyala saat dilewati,
+ tetapi motor **tidak berhenti** di sana:
+ 
+-- A0 HIGH yang jaraknya dari target lebih dari `STOP_TOLERANCE_MM` **diabaikan**
+-  (`checkA0Flag()` mengembalikan `false`).
++- A0 HIGH **sebelum** target (flag meter lain dan masih >80 mm dari target)
++  **diabaikan** (`checkA0Flag()` mengembalikan `false`).
++- Plat titik awal juga dikecualikan: motor harus sempat membaca A0 LOW dulu
++  sebelum HIGH berikutnya boleh mengonfirmasi target.
+ - **Posisi tidak diubah dan tidak dihitung ulang** — posisi selalu dari hitungan
+   rotasi, jadi tidak ada yang perlu disinkronkan.
+ - Plat yang terlewat tetap **tercatat** di log UDP sebagai
+   `SENSOR:A0_HIGH;FLAG=5;POS=…;TGT=8`, berguna untuk diagnosa.
++- Setelah target terlewati 10 cm, HIGH pertama **diterima** sebagai plat target.
++  Ini yang membuat offset plat ke depan tetap berhenti di sensor, bukan di batas
++  rotasi.
+ 
+ ### Geometri rel: posisi memakai SKALA-LABEL, bukan jarak fisik
+ 
+@@ -109,17 +133,25 @@
+ > `HOME_ORIGIN_METER = 17.7` di `src/App.tsx`) **hanya untuk tampilan** — perintah
+ > `@<mm>` yang dikirim ke firmware tetap `5000`–`17000` apa adanya.
+ 
+-### Menuning toleransi
++### Tidak ada batas jarak rotasi; hanya jendela pemilihan sensor
+ 
+-Satu konstanta saja, di `Basic_Test_UDP.ino`:
++`STOP_TOLERANCE_MM` sekarang hanya nilai historis dan **tidak dipakai** sebagai
++gerbang berhenti. Jangan mengubahnya untuk memperbaiki posisi; yang menentukan
++adalah A0 HIGH di plat target.
++
++Tidak ada lagi `OVERSHOOT_MAX_MM` / `A0_DOWN_SEARCH_EXTRA_MM`. Jika A0 tidak
++pernah HIGH, motor berhenti di **limit A1** atau E-STOP, bukan di hitungan
++rotasi. Dua konstanta yang tersisa hanya memilih HIGH mana yang dianggap target:
+ 
+ ```cpp
+-#define STOP_TOLERANCE_MM 30      // 30 mm = 3,0 cm
++#define A0_TARGET_WINDOW_MM 80  // toleransi dekat target; BUKAN batas berhenti
++#define A0_PASS_MARGIN_MM 100   // HIGH pertama setelah target +10 cm diterima
+ ```
+ 
+-Ubah **hanya angka itu** lalu compile ulang. Batas wajar 20–50 mm. Nilai ini
+-sekaligus berfungsi sebagai jendela konfirmasi sensor dan sebagai batas
+-kelebihan jarak pada kondisi 2.
++Jangan memperlebar `A0_TARGET_WINDOW_MM` untuk menutupi offset besar: plat
++tetangga berjarak 1 m, jadi jendela lebar bisa berhenti di plat yang salah.
++Offset ke depan ditangani oleh `A0_PASS_MARGIN_MM`; offset ke belakang masih
++memanfaatkan flag meter target (toleransi pembulatan ±500 mm).
+ 
+ ### Menguji logikanya tanpa board
+ 
+@@ -156,7 +188,9 @@
+ | `stepsPerRevolution` | `1600` (sesuaikan SW1–SW3 motor driver) |
+ | kecepatan | `speedFast 30` · `speedMedium 200` · **`speedSlow 500`** · `speedSlow2 5000` |
+ | lintasan | `stepsPerMM = 1600 / 19` ≈ 84,2 langkah/mm (1 langkah ≈ 0,012 mm) |
+-| toleransi stop | `STOP_TOLERANCE_MM = 30` mm (3,0 cm) — konfirmasi sensor + batas kelebihan |
++| toleransi stop | `STOP_TOLERANCE_MM = 30` mm (3,0 cm) — historis, bukan gerbang berhenti |
++| jendela sensor | `A0_TARGET_WINDOW_MM = 80` mm; offset ke depan via `A0_PASS_MARGIN_MM = 100` mm |
++| batas darurat | tidak ada batas jarak; bila A0 tidak pernah HIGH, berhenti di limit A1 / E-STOP |
+ | asal skala | `ZERO_ORIGIN_MM = 4700` · `HOME_ORIGIN_MM = 17700` (lihat "Geometri rel") |
+ 
+ ## 3. Protokol UDP (port 8888)
+@@ -328,12 +362,17 @@
+ - **A1 (HOME/ZERO)** dianggap sah **hanya bila benar-benar berubah dari LOW → HIGH
+   selagi motor bergerak**. Sensor yang macet HIGH sejak awal (pull-down hilang /
+   kabel putus) **tidak** akan memvalidasi — ZERO dan gerakan posisi tetap terkunci.
+-- **A0 (penanda meter)** jadi **konfirmasi kedua**, bukan penentu berhenti.
+-  A0 HIGH di dalam jendela `STOP_TOLERANCE_MM` dari target → `ARRIVE:OK` (popup
+-  normal). A0 HIGH **jauh** dari target (mis. ada tekan di 7,6 m sementara target
+-  10 m) → **diabaikan**, motor tetap lanjut; tidak ada lagi popup di bukan titik
+-  uji. A0 tidak pernah HIGH → motor menelusuri sampai kelebihan toleransi lalu
+-  `ARRIVE:OFF_POINT` supaya operator tahu dan memutuskan.
++- **A0 (penanda meter)** adalah **penentu berhenti**. A0 HIGH di plat target
++  (flag target, ±80 mm, atau HIGH pertama setelah target +10 cm) →
++  `ARRIVE:OK` (popup normal), baik naik maupun turun. A0 HIGH **sebelum**
++  target (mis. ada tekan di 7,6 m sementara target 10 m) → **diabaikan**, motor
++  tetap lanjut; tidak ada popup di bukan titik uji. A0 tidak pernah HIGH → motor
++  terus merayap sampai limit A1 / E-STOP lalu `ARRIVE:OFF_POINT` supaya operator
++  tahu dan memutuskan. Tidak ada cap jarak rotasi.
++- **Arah turun** juga berhenti di HIGH pertama pada plat target; tidak ada mode
++  tunggu-LOW. Tepi HIGH naik/turun bisa berbeda selebar plat, dan itu diterima
++  karena sensor yang menjadi acuan. Koreksi manual tetap memakai jarak yang
++  diminta operator.
+ 
+ > **Penting — mode pin sensor (WAJIB dipilih saat compile).** Firmware berhenti
+ > dengan `#error` kalau mode-nya belum dipilih, jadi tidak ada lagi firmware
+@@ -371,10 +410,11 @@
+ #   --build-property build.extra_flags=-DSENSOR_PULLUP_INT Basic_Test_UDP/
+ ```
+ 
+-Hasil build yang diharapkan: `Sketch uses 21158 bytes (68%)`.
++Hasil build yang diharapkan: sekitar `Sketch uses 22298 bytes (72%)` untuk mode
++`SENSOR_PULLDOWN_EXT`; mode pull-up sekitar `22304 bytes (72%)`.
+ 
+ Verifikasi setelah upload: kirim `y`, harus dibalas
+-`OK;FW=6.0;KOREKSI=1;STEP=1;MAX=100`. Balasan itulah jabat tangan kapabilitas
++`OK;FW=6.1;KOREKSI=1;JOG=1;STEP=1;MAX=100`. Balasan itulah jabat tangan kapabilitas
+ yang mengaktifkan tombol koreksi di aplikasi — kalau yang muncul `OK` polos,
+ artinya board masih berjalan firmware lama, dan aplikasi **sengaja** mematikan
+ tombol Maju/Mundur.

@@ -1,0 +1,22 @@
+{
+  "name": "atg-6-0",
+  "private": true,
+  "version": "6.0.0",
+  "description": "Aplikasi desktop otomasi pengujian ATG horizontal (kontrol firmware Basic_Test_UDP via UDP/LAN).",
+  "author": "ATG Metrologi",
+  "type": "module",
+  "dependencies": {
+    "@google/genai": "^2.4.0",
+    "@tailwindcss/vite": "^4.1.14",
+    "@vitejs/plugin-react": "^5.0.4",
+    "dotenv": "^17.2.3",
+    "express": "^4.21.2",
+    "jszip": "^3.10.1",
+    "lucide-react": "^0.546.0",
+    "motion": "^12.23.24",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1",
+    "vite": "^6.2.3"
+  },
+  "main": "electron/main.cjs"
+}

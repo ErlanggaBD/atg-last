@@ -1,0 +1,391 @@
+--- backup-firmware-20261026-105307/firmware_logic_test.cpp	2026-10-23 08:10:58.146182611 +0700
++++ tools/firmware-test/firmware_logic_test.cpp	2026-10-26 12:22:12.431588347 +0700
+@@ -5,11 +5,11 @@
+ // lalu memanggil fungsi gerbang berhentinya dengan sensor yang dikendalikan.
+ //
+ // Yang diuji (hasil lapangan):
+-//   - motor boleh berhenti kurang / lebih dari plat kalau acuannya meter bulat
+-//   - acuan baru: jarak ROTASI dalam jendela STOP_TOLERANCE_MM
++//   - acuan berhenti: A0 HIGH di flag target, bukan jarak rotasi
+ //   - A0 menyala jauh dari target harus TIDAK dihitung sebagai kedatangan
+-//   - A0 tidak pernah menyala -> motor merayap pelan sampai OVERSHOOT_MAX_MM,
+-//     lalu berhenti dan melaporkan OFF_POINT
++//   - arah TURUN juga berhenti di HIGH pertama, tidak menunggu A0 LOW
++//   - A0 tidak pernah menyala -> motor merayap sampai limit fisik A1 / E-STOP,
++//     lalu berhenti dan melaporkan OFF_POINT; tidak ada cap jarak rotasi
+ //
+ // Build:  bash tools/firmware-test/run.sh
+ // ===========================================================================
+@@ -73,9 +73,19 @@
+ }
+ 
+ bool g_limitHigh = false;           // A1 (limit) dipaksa HIGH — uji kalibrasi tanpa plat
++// A1 fisik bisa disimulasikan pada posisi tertentu untuk uji "sensor A0 mati":
++// motor sekarang tidak berhenti karena batas rotasi, jadi pengaman terakhirnya
++// adalah limit A1. Default -/+ tak terhingga = tidak pernah terpicu.
++double g_limitLowerMm = -1e9;
++double g_limitUpperMm = 1e9;
+ 
+ int senseHook(int pin) {
+-  if (pin == limitPin) return g_limitHigh ? HIGH : LOW;  // A1: home/zero limit
++  if (pin == limitPin) {  // A1: home/zero limit
++    if (g_limitHigh) return HIGH;
++    double p = physicalMm();
++    if (p <= g_limitLowerMm || p >= g_limitUpperMm) return HIGH;
++    return LOW;
++  }
+   if (pin != sensePin) return LOW;  // selain A0/A1 selalu LOW: bukan home/zero
+   if (g_sensorDead) return LOW;
+   if (g_buttonActive && rotationMm() >= g_buttonFromMm &&
+@@ -101,8 +111,20 @@
+   homeDone = false;
+   zeroDone = false;
+   g_limitHigh = false;
++  g_limitLowerMm = -1e9;
++  // Untuk kenyamanan harness: skenario A0 mati yang paling umum adalah titik
++  // 5000. Pasang A1 simulasi 300 mm di atasnya supaya motor berhenti di limit
++  // fisik, bukan berjalan sampai ujung rel virtual. Uji yang memakai target
++  // lain menimpa nilai ini setelah reset.
++  g_limitUpperMm = sensorDead ? 5300.0 : 1e9;
+   moveTargetMm = -1;
+   koreksiTerpakaiMm = 0;
++  a0HighLogged = false;
++  a0MustLeaveStart = false;
++  a0LeftStart = true;
++  sensorArrived = false;
++  sensorConfirmed = false;
++  a0ApproxMM = -1;
+   setPosisi(0);
+ }
+ 
+@@ -249,18 +271,21 @@
+             std::to_string(pos));
+ }
+ 
+-static void test_sensor_dead_stops_at_overshoot() {
+-  g_case = "A0 mati total -> berhenti pada batas merayap OVERSHOOT_MAX_MM";
++static void test_sensor_dead_stops_at_limit_a1() {
++  g_case = "A0 mati total -> berhenti di limit A1, bukan batas rotasi";
+   sim::reset(0.0, true);
+   primeCalibration();
++  // Simulasikan A1 500 mm di atas target. Firmware harus melewati batas
++  // rotasi lama (300 mm) dan baru berhenti di limit fisik ini.
++  sim::g_limitUpperMm = 10500.0;
+   sim::clearOutput();
+   handlePositionValue(10000);
+ 
+-  check(sim::sent("ARRIVE:OFF_POINT"), "harus OFF_POINT");
++  check(sim::sent("ARRIVE:OFF_POINT"), "harus OFF_POINT di limit A1");
+   long delta = atol(sim::field("DELTA").c_str());
+-  check(delta <= OVERSHOOT_MAX_MM + 2,
+-        "kelebihan tidak boleh jauh lewat batas merayap, didapat " + std::to_string(delta));
+-  check(delta > 0, "kelebihan harus positif (lewati target), didapat " + std::to_string(delta));
++  check(delta >= 498 && delta <= 502,
++        "harus berhenti di A1 ~10500, bukan batas rotasi 300 mm; delta=" +
++            std::to_string(delta));
+   check(sim::sent("POS_DONE:10000"), "POS_DONE tetap polos untuk app lama");
+ }
+ 
+@@ -294,26 +319,26 @@
+ }
+ 
+ static void test_stray_sensor_high_with_dead_plate_reports_offpoint() {
+-  g_case = "tekan di luar titik DAN plat target hilang -> OFF_POINT";
++  g_case = "tekan di luar titik DAN plat target hilang -> OFF_POINT di A1";
+   // Kasus terburuk: ada tekan palsu di 7,6 m, dan plat di 10 m tidak terbaca
+   // (kotor/sensor mati). Motor tetap lanjut ke target, lalu merayap sampai
+-  // OVERSHOOT_MAX_MM, dan operator diberi tahu.
++  // limit A1, dan operator diberi tahu.
+   sim::reset(0.0, /*sensorDead=*/true, /*buttonActive=*/true,
+              /*buttonFromMm=*/7600.0, /*buttonUntilMm=*/7610.0);
+   primeCalibration();
++  sim::g_limitUpperMm = 10500.0;
+   sim::clearOutput();
+   handlePositionValue(10000);
+ 
+   check(sim::sent("ARRIVE:OFF_POINT"),
+         "harus OFF_POINT — motor berhenti lewat target, bukan tepat di titik");
+-  check(posisi >= 10000,
+-        "tidak boleh berhenti di 7,6 m; posisi=" + std::to_string(posisi));
+-  check(posisi <= 10000 + OVERSHOOT_MAX_MM + 2,
+-        "kelebihan dibatasi batas merayap; posisi=" + std::to_string(posisi));
++  check(posisi >= 10498 && posisi <= 10502,
++        "harus berhenti di limit A1 10500, bukan batas rotasi; posisi=" +
++            std::to_string(posisi));
+ }
+ 
+ static void test_downward_also_works() {
+-  g_case = "arah TURUN juga memakai gerbang rotasi";
++  g_case = "arah TURUN tetap berhenti di dalam plat target";
+   // Reset dulu, baru isi state. Urutannya penting: sim::reset() ikut
+   // mennolkan kalibrasi dan posisi firmware, jadi state yang ditulis
+   // sebelumnya akan dihapus diam-diam.
+@@ -330,6 +355,184 @@
+         "posisi akhir harus di dalam plat 5000 mm, didapat " + std::to_string(posisi));
+ }
+ 
++static void test_downward_stops_at_first_high() {
++  g_case = "turun berhenti di A0 HIGH pertama, tidak menunggu LOW";
++
++  // Naik dari ZERO ke 10 m: berhenti di tepi bawah plat.
++  sim::reset(0.0, false);
++  primeCalibration();
++  sim::clearOutput();
++  handlePositionValue(10000);
++  long upPos = atol(sim::field("POS").c_str());
++
++  // Turun dari 15 m ke 10 m: HIGH pertama ada di tepi atas plat. Motor harus
++  // langsung berhenti di situ, bukan melanjutkan sampai A0 LOW.
++  sim::reset(0.0, false);
++  setPosisi(15000);
++  homeDone = true;
++  zeroDone = true;
++  koreksiTerpakaiMm = 0;
++  moveTargetMm = -1;
++  posisiBergerak = false;
++  sim::clearOutput();
++  handlePositionValue(10000);
++  long downPos = atol(sim::field("POS").c_str());
++
++  check(sim::sent("ARRIVE:OK"), "turun ke target harus OK");
++  check(downPos >= 10000,
++        "turun harus berhenti di HIGH pertama (tepi atas, POS >= target); didapat " +
++            std::to_string(downPos));
++  check(downPos <= 10000 + (long)sim::PLATE_HALF_MM + 2,
++        "turun harus tetap di dalam plat target; didapat " +
++            std::to_string(downPos));
++  check(!sim::sent("SENSOR:A0_RELEASE"),
++        "tidak boleh ada mode tunggu A0 LOW");
++  check(downPos > upPos,
++        "naik dan turun boleh berbeda selebar plat karena sama-sama berhenti di HIGH; " +
++            std::to_string(upPos) + " vs " + std::to_string(downPos));
++}
++
++static void test_downward_with_drift_stops_at_first_high() {
++  g_case = "turun dengan drift berhenti di HIGH pertama dalam plat";
++
++  sim::reset(30.0, false);
++  primeCalibration();
++  sim::clearOutput();
++  handlePositionValue(10000);
++  double upPhysical = sim::physicalMm();
++
++  sim::reset(30.0, false);
++  setPosisi(15000);
++  homeDone = true;
++  zeroDone = true;
++  koreksiTerpakaiMm = 0;
++  moveTargetMm = -1;
++  posisiBergerak = false;
++  sim::clearOutput();
++  handlePositionValue(10000);
++  double downPhysical = sim::physicalMm();
++
++  check(sim::sent("ARRIVE:OK"), "turun dengan drift 30 harus OK");
++  check(downPhysical >= 10000 - sim::PLATE_HALF_MM - 2 &&
++            downPhysical <= 10000 + sim::PLATE_HALF_MM + 2,
++        "turun harus berhenti di dalam plat target; fisik=" +
++            std::to_string(downPhysical));
++  check(downPhysical > upPhysical,
++        "HIGH pertama dari arah turun ada di tepi atas; fisik " +
++            std::to_string(upPhysical) + " vs " + std::to_string(downPhysical));
++  check(!sim::sent("SENSOR:A0_RELEASE"),
++        "turun tidak boleh menunggu A0 LOW");
++}
++
++static void test_downward_offset_350_still_finds_plate() {
++  g_case = "turun dengan offset 350 mm tetap sampai plat target";
++  // Kasus lapangan: target 10 m secara rotasi, tetapi plat fisik bergeser
++  // 350 mm. Firmware tidak punya cap jarak lagi; motor tetap mencari sampai
++  // A0 HIGH di plat target, tanpa menunggu LOW.
++  sim::reset(350.0, false);
++  primeCalibration();
++  sim::clearOutput();
++  handlePositionValue(10000);
++  long upPos = atol(sim::field("POS").c_str());
++  double upPhysical = sim::physicalMm();
++  check(sim::sent("ARRIVE:OK"), "naik dengan offset 350 harus OK");
++
++  sim::reset(350.0, false);
++  setPosisi(15000);
++  homeDone = true;
++  zeroDone = true;
++  koreksiTerpakaiMm = 0;
++  moveTargetMm = -1;
++  posisiBergerak = false;
++  sim::clearOutput();
++  handlePositionValue(10000);
++  long downPos = atol(sim::field("POS").c_str());
++  double downPhysical = sim::physicalMm();
++
++  check(sim::sent("ARRIVE:OK"), "turun dengan offset 350 harus OK, bukan OFF_POINT");
++  check(!sim::sent("OFF_POINT"), "offset 350 masih dalam jangkauan pencarian turun");
++  check(upPhysical >= 10000 - sim::PLATE_HALF_MM - 2 &&
++            upPhysical <= 10000 + sim::PLATE_HALF_MM + 2,
++        "naik harus berhenti di dalam plat; fisik=" + std::to_string(upPhysical));
++  check(downPhysical >= 10000 - sim::PLATE_HALF_MM - 2 &&
++            downPhysical <= 10000 + sim::PLATE_HALF_MM + 2,
++        "turun harus berhenti di dalam plat; fisik=" + std::to_string(downPhysical));
++  check(downPos > upPos,
++        "turun berhenti di HIGH pertama (tepi atas), naik di tepi bawah; " +
++            std::to_string(upPos) + " vs " + std::to_string(downPos));
++  check(!sim::sent("SENSOR:A0_RELEASE"),
++        "turun tidak boleh menunggu A0 LOW");
++}
++
++static void test_downward_14m_large_offset_stops_at_plate() {
++  g_case = "turun 15->14 offset 700 mm: berhenti di plat 14, bukan plat 15";
++  // Reproduksi laporan lapangan: di plat 15 fisik, rotasi sudah 14,3 m;
++  // target 14 m. Plat 14 fisik ada di rotasi 13,3 m (700 mm setelah target).
++  // Firmware lama berhenti di 60 cm dan OFF_POINT sebelum plat. Firmware baru
++  // harus melewati plat 15 (start), lalu berhenti di A0 HIGH plat 14.
++  sim::reset(700.0, false);
++  setPosisi(14300);
++  homeDone = true;
++  zeroDone = true;
++  koreksiTerpakaiMm = 0;
++  moveTargetMm = -1;
++  posisiBergerak = false;
++  sim::clearOutput();
++  handlePositionValue(14000);
++
++  double physical = sim::physicalMm();
++  check(sim::sent("ARRIVE:OK"), "harus OK di plat 14, bukan OFF_POINT");
++  check(!sim::sent("OFF_POINT"), "tidak boleh OFF_POINT saat plat 14 terbaca");
++  check(physical >= 14000 - sim::PLATE_HALF_MM - 2 &&
++            physical <= 14000 + sim::PLATE_HALF_MM + 2,
++        "harus berhenti di plat fisik 14 m, bukan plat 15; fisik=" +
++            std::to_string(physical));
++  check(!sim::sent("SENSOR:A0_RELEASE"),
++        "turun tidak boleh menunggu A0 LOW");
++}
++
++static void test_downward_sensor_dead_stops_at_limit_a1() {
++  g_case = "turun: A0 mati -> OFF_POINT di limit A1, bukan batas 60 cm";
++  sim::reset(0.0, /*sensorDead=*/true);
++  setPosisi(15000);
++  homeDone = true;
++  zeroDone = true;
++  koreksiTerpakaiMm = 0;
++  moveTargetMm = -1;
++  posisiBergerak = false;
++  // Letakkan A1 700 mm di bawah target: melewati batas rotasi lama (600 mm).
++  sim::g_limitLowerMm = 9300.0;
++  sim::g_limitUpperMm = 1e9;  // A1 atas tidak relevan untuk gerak turun
++  sim::clearOutput();
++  handlePositionValue(10000);
++
++  check(sim::sent("ARRIVE:OFF_POINT"), "harus OFF_POINT");
++  check(posisi <= 9302 && posisi >= 9298,
++        "turun harus berhenti di limit A1 9300, bukan batas rotasi; posisi=" +
++            std::to_string(posisi));
++}
++
++static void test_koreksi_down_stays_exact() {
++  g_case = "koreksi turun 1 mm tetap presisi, tidak masuk mode plat";
++  sim::reset(0.0, false);
++  // 10.070 mm berada di luar plat 10 m (plat simulasi 9940..10060).
++  setPosisi(10070);
++  homeDone = true;
++  zeroDone = true;
++  koreksiTerpakaiMm = 0;
++  moveTargetMm = 10000;
++  posisiBergerak = false;
++  sim::clearOutput();
++  handleKoreksi(-1);
++
++  check(!sim::sent("SENSOR:A0_RELEASE"),
++        "koreksi manual tidak boleh masuk mode tunggu-LOW");
++  check(posisi >= 10068 && posisi <= 10070,
++        "koreksi 1 mm tidak boleh lari ke tepi plat; posisi=" +
++            std::to_string(posisi));
++  check(sim::sent("KOREKSI:"), "harus melaporkan hasil koreksi");
++}
++
+ static void test_position_not_rounded_to_whole_meter() {
+   g_case = "posisi tidak lagi dibulatkan ke meter bulat";
+   // Berhenti di 9,965 m: versi lama (meter bulat) menulis 10000 dan hilang
+@@ -495,26 +698,26 @@
+         "tepat satu laporan kedatangan, didapat " + std::to_string(arriveCount));
+ }
+ 
+-static void test_sensor_dead_from_zero_bounded_overshoot() {
+-  g_case = "A0 mati total dari ZERO -> merayap terbatas OVERSHOOT_MAX_MM";
++static void test_sensor_dead_from_zero_stops_at_limit_a1() {
++  g_case = "A0 mati total dari ZERO -> merayap sampai limit A1";
+   sim::reset(0.0, true /* A0 mati */);
+   primeCalibration();
+   sim::clearOutput();
+   handlePositionValue(5000);
+ 
+   check(sim::sent("ARRIVE:OFF_POINT"), "harus OFF_POINT");
+-  // Berhenti pada 5000 + 300 mm (batas merayap), BUKAN 300 + 30 mm (versi lama).
+-  // Boleh 1 mm kurang: jumlah langkah dibulatkan ke bawah oleh stepsPerMM.
+-  check(posisi >= 5000 + OVERSHOOT_MAX_MM - 1 &&
+-            posisi <= 5000 + OVERSHOOT_MAX_MM,
+-        "harus berhenti di 5299..5300, didapat " + std::to_string(posisi));
++  // A1 simulasi ada di 5300 (lihat sim::reset). Yang penting: batasnya limit
++  // fisik, bukan batas rotasi; firmware tidak punya cap 30/60 cm lagi.
++  check(posisi >= 5300 - 2 && posisi <= 5300,
++        "harus berhenti di A1 5298..5300, didapat " + std::to_string(posisi));
+ }
+ 
+ // ---------------------------------------------------------------------------
+ // ATG-6.0 — KOREKSI JARAK MANUAL (maju/mundur saat motor meleset)
+ // ---------------------------------------------------------------------------
+ // Semua skenario bermula dari kondisi yang sama: A0 mati total, jadi motor ke
+-// 5000 berakhir merayap sampai OVERSHOOT_MAX_MM dan melaporkan OFF_POINT.
++// 5000 berakhir merayap sampai limit A1 simulasi (5300) dan melaporkan
++// OFF_POINT.
+ // Itulah situasi yang membuat popup koreksi muncul di aplikasi.
+ 
+ static void test_koreksi_maju_dan_mundur_tepat_1mm() {
+@@ -790,7 +993,7 @@
+   g_case = "koreksi sampai masuk toleransi -> status jadi OK";
+   sim::reset(0.0, true /* A0 mati saat tiba */);
+   primeCalibration();
+-  handlePositionValue(5000);        // OFF_POINT di ~5299 (batas merayap 300 mm)
++  handlePositionValue(5000);        // OFF_POINT di ~5300 (limit A1 simulasi)
+   check(sim::sent("ARRIVE:OFF_POINT"), "harus mulai dari OFF_POINT");
+ 
+   // Simulasikan pillar yang sudah dikembalikan ke dekat plat (dalam jendela
+@@ -946,10 +1149,8 @@
+   setup();  // menginisialisasi stepsPerMM (butuh stub Ethernet agar tidak hang)
+ 
+   printf("=== UJI LOGIKA GERBANG BERHENTI (firmware asli) ===\n");
+-  printf("STOP_TOLERANCE_MM = %d mm (%.1f cm)\n", STOP_TOLERANCE_MM,
+-         STOP_TOLERANCE_MM / 10.0);
+-  printf("OVERSHOOT_MAX_MM = %d mm (%.1f cm) — batas merayap bila A0 belum terdeteksi\n",
+-         OVERSHOOT_MAX_MM, OVERSHOOT_MAX_MM / 10.0);
++  printf("Berhenti normal: A0 HIGH pada plat target (bukan batas rotasi)\n");
++  printf("A0 mati/plat hilang: berhenti di limit A1 / E-STOP\n");
+   printf("ZERO_ORIGIN_MM = %d, HOME_ORIGIN_MM = %d\n\n", ZERO_ORIGIN_MM,
+          HOME_ORIGIN_MM);
+ 
+@@ -957,10 +1158,16 @@
+   test_small_drift_still_confirms();
+   test_drift_absorbed_by_plate_width();
+   test_large_drift_still_confirmed_by_sensor();
+-  test_sensor_dead_stops_at_overshoot();
++  test_sensor_dead_stops_at_limit_a1();
+   test_early_button_press_does_not_stop_motor();
+   test_stray_sensor_high_with_dead_plate_reports_offpoint();
+   test_downward_also_works();
++  test_downward_stops_at_first_high();
++  test_downward_with_drift_stops_at_first_high();
++  test_downward_offset_350_still_finds_plate();
++  test_downward_14m_large_offset_stops_at_plate();
++  test_downward_sensor_dead_stops_at_limit_a1();
++  test_koreksi_down_stays_exact();
+   test_position_not_rounded_to_whole_meter();
+ 
+   printf("--- geometri rel (koreksi titik nol) ---\n");
+@@ -970,7 +1177,7 @@
+   test_last_plate_is_12300mm_from_zero();
+   test_adjacent_plates_are_1000mm();
+   test_plate_passed_mid_travel_does_not_stop_motor();
+-  test_sensor_dead_from_zero_bounded_overshoot();
++  test_sensor_dead_from_zero_stops_at_limit_a1();
+ 
+   printf("--- ATG-6.0: koreksi jarak manual (maju/mundur) ---\n");
+   printf("KOREKSI_STEP_MM = %d mm, KOREKSI_BATAS_MM = %d mm\n\n",

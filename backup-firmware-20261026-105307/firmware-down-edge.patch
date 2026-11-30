@@ -1,0 +1,280 @@
+--- backup-firmware-20261026-105307/Basic_Test_UDP.ino	2026-10-23 08:30:43.058625319 +0700
++++ Basic_Test_UDP/Basic_Test_UDP.ino	2026-10-26 12:23:04.751959147 +0700
+@@ -70,19 +70,22 @@
+  *   ditentukan (mis. Arduino IDE), default-nya SENSOR_PULLDOWN_EXT (unit
+  *   lapangan); #error hanya muncul kalau keduanya dipilih sekaligus.
+  *   Selama gerakan posisi @<mm> (naik/turun) setelah kalibrasi, tiap step dicek.
+- *   ATG-6.1: A0 adalah PENENTU UTAMA motor berhenti — motor berhenti BEGITU
+- *   A0 HIGH pada flag yang meter-nya sama dengan target (flagMeter ==
+- *   targetMeter), lalu aplikasi membuka popup biasa TANPA tombol koreksi.
++ *   ATG-6.1: A0 adalah PENENTU UTAMA motor berhenti. Motor berhenti BEGITU
++ *   A0 HIGH pada plat target: flag meter target, dalam ±80 mm, atau HIGH
++ *   pertama setelah target terlewati 10 cm. Berlaku arah NAIK maupun TURUN.
++ *   Rotasi hanya dipakai untuk menghitung posisi dan memilih target; rotasi
++ *   BUKAN acuan berhenti. Aplikasi membuka popup biasa TANPA tombol koreksi.
+  *   Ini membalik keputusan ATG-5.0 (yang mengunci berhenti pada jarak rotasi
+  *   STOP_TOLERANCE_MM) karena hasil uji lapangan: sensor sudah terdeteksi tapi
+  *   motor tetap jalan. A0 TIDAK menyinkronkan posisi — posisi selalu dari
+  *   hitungan ROTASI. Plat yang dilewati di tengah perjalanan (mis. operator
+  *   mulai pengujian di titik 8 m, jadi plat 5 m dilewati) hanya tercatat sebagai
+  *   "SENSOR:A0_HIGH;FLAG=<meter>" lalu motor terus berjalan tanpa mengubah
+- *   posisi. Kalau A0 tak pernah terpicu, motor merayap pelan (speedMedium)
+- *   sampai flag target terdeteksi, atau sampai batas OVERSHOOT_MAX_MM lalu
+- *   berhenti dan aplikasi membuka popup DENGAN tombol koreksi
+- *   (ARRIVE:OFF_POINT). A0 tidak aktif saat homing (HOME/ZERO) dan jog ukur.
++ *   posisi. Kalau A0 tak pernah terpicu, motor terus merayap pelan
++ *   (speedMedium) sampai limit fisik A1 / E-STOP, lalu berhenti dan aplikasi
++ *   membuka popup DENGAN tombol koreksi (ARRIVE:OFF_POINT). Tidak ada batas
++ *   jarak rotasi 30/60 cm; rotasi bukan acuan berhenti.
++ *   A0 tidak aktif saat homing (HOME/ZERO) dan jog ukur.
+  *
+  * ARAH GERAK (koordinat posisi skala-label; 0 TIDAK dipakai — titik paling
+  * bawah yang dipakai adalah 4700 di limit A1 ujung bawah / "ZERO"):
+@@ -192,19 +195,22 @@
+ #define speedMedium 200
+ #define speedSlow 500
+ #define speedSlow2 5000
+-// ATG-6.0 — jarak MERAYAP bila A0 belum terdeteksi saat jarak rotasi selesai.
+-// Perbaikan anomali lapangan "sensor belum terdeteksi tapi motor sudah
+-// berhenti" (mis. turun 17 -> 16 m): plat fisik bisa sedikit lebih jauh dari
+-// hitungan rotasi (drift lapangan), jadi motor TIDAK boleh berhenti buta di
+-// titik rotasi. Motor merayap pelan (speedMedium) terus sampai A0 HIGH di
+-// flag meter target (ARRIVE:OK), atau sampai jarak OVERSHOOT_MAX_MM tercapai —
+-// kalau tetap tidak terdeteksi (plat benar-benar hilang / sensor mati),
+-// berhenti paksa dan aplikasi memberi tahu operator (ARRIVE:OFF_POINT ->
+-// popup dengan tombol koreksi). Berlaku naik & turun.
+-// Resolusi rotasi = 1/84,2 langkah/mm = 0,012 mm/langkah, jadi 300 mm hanya
+-// ~25.260 langkah — aman untuk stepper.
+-// Untuk tuning di lapangan: ubah HANYA angka di bawah, lalu compile ulang.
+-#define OVERSHOOT_MAX_MM 300      // 300 mm = 30 cm (jaring pengaman merayap)
++// ATG-6.1 — jarak MERAYAP bila A0 belum terdeteksi saat jarak rotasi selesai.
++// Motor TIDAK berhenti karena jarak rotasi. Setelah jarak perintah selesai,
++// motor merayap pelan (speedMedium) terus sampai A0 HIGH di sekitar flag
++// target. Rotasi hanya memberi tahu kapan kita mendekati/melewati target;
++// pemicu berhenti tetap sensor A0.
++//
++// Tidak ada lagi batas 30/60 cm. Kalau A0 benar-benar mati atau plat hilang,
++// pengaman terakhir adalah limit fisik A1 di ujung rel (dan E-STOP operator).
++// Jendela di bawah hanya untuk memilih HIGH yang dianggap plat target:
++//   - flag meter target / dalam ±80 mm dari target, ATAU
++//   - HIGH pertama setelah target terlewati 10 cm.
++// Jendela sengaja TIDAK lebar: plat tetangga berjarak 1 m, jadi jendela 90 cm
++// bisa salah berhenti di plat sebelumnya saat offset kalibrasi 35 cm.
++// Start plate dikecualikan: motor harus keluar dulu dari plat titik awal.
++#define A0_TARGET_WINDOW_MM 80
++#define A0_PASS_MARGIN_MM 100
+ 
+ // ATG-6.1 — jendela kedatangan dalam MILIMETER. Bukan acuan berhenti motor
+ // (acuan utamanya sensor A0, lihat checkA0Flag); dipakai sebagai acuan
+@@ -290,6 +296,8 @@
+ long moveSteps = 0;          // langkah step yang sudah ditempuh pada gerakan posisi aktif
+ bool sensorArrived = false;  // true = motor berhenti karena flag target (A0) terdeteksi
+ bool a0HighLogged = false;   // true = penekanan A0 sudah dilaporkan ke log (sekali per tekan)
++bool a0MustLeaveStart = false; // true = jangan berhenti di plat titik awal
++bool a0LeftStart = true;       // true = sudah keluar dari plat titik awal
+ // Posisi pillar SAAT A0 terpicu, TIDAK dibulatkan ke meter bulat (mm).
+ // ATG-5.0: `posisi` TIDAK lagi dibulatkan ke meter bulat. Sebelumnya nilai ini
+ // diisi dari meter bulat (flagMeter * 1000) sehingga error pembulatan
+@@ -299,14 +307,13 @@
+ long a0ApproxMM = -1;
+ 
+ // --- ATG-6.1: vonis kedatangan (sensor A0 sebagai acuan) ----------------
+-// Keberhasilan sebuah titik ditentukan SATU hal utama:
+-//   sensor A0 HIGH pada flag yang meter-nya SAMA dengan target
+-//   (flagMeter == targetMeter) — inilah acuan berhenti, dan motor berhenti
+-//   tepat di plat itu.
+-// Kalau A0 tak pernah terpicu, motor merayap pelan sampai OVERSHOOT_MAX_MM
+-// lalu berhenti paksa. Hasilnya dilaporkan ke aplikasi sebagai status
+-// "melewati titik" supaya operator memutuskan sendiri mau mengisikan nilai
+-// atau melewati titiknya.
++// Keberhasilan sebuah titik ditentukan SATU hal: sensor A0 HIGH pada plat
++// target. Rotasi hanya indikator kapan target didekati/dilewati; rotasi BUKAN
++// pemicu berhenti. Plat titik awal dikecualikan sampai A0 sempat LOW.
++// Kalau A0 tak pernah terpicu, motor terus merayap sampai limit A1 / E-STOP,
++// lalu berhenti dan melaporkan OFF_POINT.
++// Hasilnya dilaporkan ke aplikasi sebagai status "melewati titik" supaya
++// operator memutuskan sendiri mau mengisikan nilai atau melewati titiknya.
+ bool sensorConfirmed = false;  // true = A0 HIGH di flag titik uji (sensor sah)
+ // (actualStopMM / arrivalDeltaMM tidak disimpan: kedua angka itu sudah ikut
+ //  terkirim di pesan ARRIVE:, jadi tidak perlu state tambahan.)
+@@ -430,13 +437,30 @@
+ //    posisi naik/turun setelah kalibrasi (moveTargetMm > 0).
+ bool checkA0Flag() {
+   if (moveTargetMm <= 0) return false;             // bukan gerakan posisi aktif
+-  if (digitalRead(sensePin) != 1) { a0HighLogged = false; return false; } // belum di atas flag
+ 
+   float approx = moveStartPosMM +
+                  (moveDir == 'U' ? (moveSteps / stepsPerMM) : -(moveSteps / stepsPerMM));
+   int flagMeter = (approx > 0) ? (int)((approx + 500.0) / 1000.0)
+                                : (int)((approx - 500.0) / 1000.0);
+   int targetMeter = (moveTargetMm + 500) / 1000;   // target 6000 -> meter 6
++  long distToTarget = (long)approx - (long)moveTargetMm;
++  if (distToTarget < 0) distToTarget = -distToTarget;
++
++  // Jendela target hanya indikator; yang berhenti tetap A0 HIGH.
++  // Jendela kecil (±8 cm) plus flag meter target. Offset lebih besar ditangani
++  // oleh passedTarget di bawah, bukan dengan memperlebar jendela — jendela
++  // lebar bisa menangkap plat tetangga.
++  bool inTargetWindow = (distToTarget <= A0_TARGET_WINDOW_MM);
++  bool passedTarget =
++      (moveDir == 'U') ? (approx >= (float)moveTargetMm + A0_PASS_MARGIN_MM)
++                       : (approx <= (float)moveTargetMm - A0_PASS_MARGIN_MM);
++  bool atTargetFlag = (flagMeter == targetMeter) || inTargetWindow || passedTarget;
++
++  if (digitalRead(sensePin) != 1) {
++    a0HighLogged = false;
++    a0LeftStart = true;   // sudah keluar dari plat titik awal (atau memang low)
++    return false;         // belum di atas flag
++  }
+ 
+   // Lapor ke UDP: sensor A0 sekarang HIGH di titik itu (sekali per penekanan)
+   if (!a0HighLogged) {
+@@ -446,35 +470,26 @@
+   }
+ 
+   // --- ATG-6.1: GERBANG BERHENTI BERBASIS SENSOR (A0) -----------------------
+-  // Perubahan dari ATG-5.0, sesuai permintaan operator setelah uji lapangan:
+-  // "motor tidak berhenti saat sensor sudah terdeteksi". Gerbang lama
+-  // membandingkan JARAK ROTASI dengan STOP_TOLERANCE_MM (30 mm); begitu flag
+-  // target terdeteksi di luar jendela setipis itu, checkA0Flag() mengembalikan
+-  // false, sensorArrived tak pernah terpasang, dan motor terus melaju meski
+-  // A0 sudah HIGH — persis keluhan di lapangan.
++  // Motor berhenti BEGITU A0 HIGH pada plat target, baik naik maupun turun.
++  // Rotasi hanya indikator kapan target didekati/dilewati; rotasi bukan acuan
++  // berhenti. Tidak ada mode tunggu A0 LOW dan tidak ada batas jarak 30/60 cm.
+   //
+-  // Sekarang yang menentukan "sudah di titik" adalah FLAG METER SENDIRI:
+-  // flagMeter == targetMeter. Titik uji diambil kelipatan 1 m (5,0-17,0) dan
+-  // flag di rel juga berjarak 1 m, jadi keduanya selalu jatuh di meter yang
+-  // sama dan motor berhenti tepat di plat yang dicentang operator.
+-  //
+-  // Dipakai ==, BUKAN >=: ATG-4.0 dulu memakai flagMeter >= targetMeter sehingga
+-  // untuk target 10 m motor sudah berhenti sejak flag 9,5 m (meleset ±500 mm).
+-  // == menutup celah itu tanpa mengembalikan masalahnya.
+-  //
+-  // Pengaman tetap ada: kalau A0 tak pernah terpicu sama sekali, motor merayap
+-  // pelan sampai OVERSHOOT_MAX_MM lalu berhenti (MoveOvershootIfNeeded) dan
+-  // aplikasi membuka popup DENGAN tombol koreksi lewat ARRIVE:OFF_POINT.
++  // Plat titik awal dikecualikan: kalau motor masih di plat awal, A0 HIGH itu
++  // bukan bukti sampai target. Motor harus sempat membaca LOW dulu. Ini
++  // mencegah berhenti seketika karena plat start masih HIGH.
++  if (a0MustLeaveStart && !a0LeftStart) {
++    return false;
++  }
++
++  // Kalau A0 HIGH masih jauh sebelum target, abaikan (plat yang dilewati).
++  // Setelah target terlewati 10 cm, HIGH pertama diterima: ini yang membuat
++  // offset besar di lapangan tetap berhenti di sensor, bukan di batas rotasi.
+   a0ApproxMM = (long)approx;
+-  // Toleransi bila selisih sensor–plat kecil (2–5 mm) bikin rounding meleset
+-  long distToTarget = (long)approx - (long)moveTargetMm;
+-  if (distToTarget < 0) distToTarget = -distToTarget;
+-  bool nearTarget = (distToTarget <= 80); // toleransi 8 cm
+-  if (flagMeter != targetMeter && !nearTarget) {
+-    // A0 HIGH di flag METER LAIN — biarkan motor lanjut sampai target
++  if (!atTargetFlag) {
+     return false;
+   }
+-  // A0 HIGH dan (flag sama ATAU dekat target) -> stop, sensor terkonfirmasi
++
++  // A0 HIGH pada target -> stop, sensor terkonfirmasi
+   sensorConfirmed = true;
+   return true;
+ }
+@@ -717,13 +732,17 @@
+ 
+ // --- ATG-6.0: merayap pelan bila sensor A0 belum mendeteksi plat ----------
+ // Skenario lapangan: motor sudah menempuh jarak rotasi target, tapi A0 belum
+-// HIGH — plat fisik bisa sedikit lebih jauh dari hitungan rotasi (drift
+-// lapangan) atau sensor belum tepat di atas plat. Motor TIDAK boleh berhenti
+-// buta di hitungan rotasi: ia merayap pelan (speedMedium) terus sampai A0 HIGH
+-// di flag meter target (ARRIVE:OK). Kalau merayap sampai OVERSHOOT_MAX_MM
+-// tetap tidak terdeteksi (plat benar-benar hilang / sensor macet), berhenti
+-// paksa dan aplikasi menampilkan popup dengan peringatan (ARRIVE:OFF_POINT ->
+-// tombol koreksi).
++// HIGH — plat fisik bisa lebih jauh dari hitungan rotasi (drift lapangan)
++// atau sensor belum tepat di atas plat. Motor TIDAK boleh berhenti buta di
++// hitungan rotasi: ia merayap pelan (speedMedium) terus sampai A0 HIGH pada
++// plat target (ARRIVE:OK). Kalau A0 benar-benar mati/plat hilang, motor baru
++// berhenti di limit fisik A1 atau E-STOP (ARRIVE:OFF_POINT -> tombol koreksi).
++//
++// ATG-6.1: TIDAK ADA batas jarak rotasi di sini. Motor terus merayap sampai
++// A0 HIGH pada plat target. Kalau A0/plat benar-benar tidak ada, pengaman
++// terakhir adalah limit fisik A1 di ujung rel (atau E-STOP operator), bukan
++// hitungan rotasi. Ini yang diminta operator: rotasi hanya indikator, sensor
++// yang menghentikan motor.
+ //
+ // Arah stepper sudah diset oleh MoveKiriByMM/MoveKananByMM sebelumnya, jadi di
+ // sini tidak perlu mengatur dirPin lagi: gerak lanjut arah yang sedang berjalan.
+@@ -732,10 +751,10 @@
+   if (estopActive) return;
+   if (moveTargetMm <= 0) return;
+ 
+-  int steps = (int)((float)OVERSHOOT_MAX_MM * stepsPerMM);
+   delayMotors = speedMedium;
+-  for (int i = 0; i < steps; i++) {
+-    if (estopActive || sensorArrived) break;
++  while (!estopActive && !sensorArrived) {
++    // Pengaman fisik: limit A1 di ujung rel. Bukan acuan rotasi.
++    if (digitalRead(limitPin) == 1) break;
+     digitalWrite(stepPin, HIGH);
+     digitalWrite(warningPin, HIGH);
+     digitalWrite(greenPin, LOW);
+@@ -744,9 +763,9 @@
+     digitalWrite(warningPin, LOW);
+     delayMotors = speedMedium;
+     moveSteps++;
+-    // Kalau A0 menyala di flag titik uji selama merayap ini, checkA0Flag()
++    // Kalau A0 menyala di plat target selama merayap ini, checkA0Flag()
+     // mengembalikan true dan sensorConfirmed=true — berhenti sebagai
+-    // kedatangan yang sah, bukan lewat jaring pengaman.
++    // kedatangan yang sah.
+     if (checkA0Flag()) { sensorArrived = true; break; }
+     if ((cmdCounter++ & 0x3F) == 0) serviceEvents();
+   }
+@@ -836,9 +855,20 @@
+     // ATG-5.0: reset state vonis kedatangan untuk gerakan ini.
+     sensorConfirmed = false;
+     a0ApproxMM = -1;
++    a0HighLogged = false;
+     moveSteps = 0;
+     moveStartPosMM = posisi;
+     moveDir = (value > posisi) ? 'U' : 'D';
++    // Jangan berhenti di plat titik awal. Motor harus keluar dulu dari plat
++    // start (A0 LOW) sebelum HIGH berikutnya boleh mengonfirmasi target.
++    // Ambang 120 mm: gerakan kecil di plat yang sama (mis. 10.060 -> 10.000)
++    // tidak perlu menunggu LOW; gerakan antar-titik (>=300 mm) selalu perlu.
++    // Ini juga menutup kasus drift besar: plat 15 bisa terbaca sebagai meter 14
++    // oleh rotasi, jadi syarat "beda meter" saja tidak cukup.
++    long startDelta = value - (long)posisi;
++    if (startDelta < 0) startDelta = -startDelta;
++    a0MustLeaveStart = (startDelta > 120);
++    a0LeftStart = !a0MustLeaveStart;
+     // Naik (nilai target > posisi) = arah yang sama dengan HOME ('+' / HIGH,
+     // menuju 17 m) ✓. Turun = arah ZERO ('-' / LOW, menuju <5 m).
+     posisiBergerak = true;   // ATG-6.0: tolak paket koreksi selama motor bergerak
+@@ -856,9 +886,10 @@
+     }
+ 
+     // ATG-6.0: kalau A0 tidak mengonfirmasi selama gerak utama, motor merayap
+-    // pelan (MoveOvershootIfNeeded) sampai flag target terdeteksi atau sampai
+-    // OVERSHOOT_MAX_MM. Sisi stepper SUDAH diset oleh MoveKiriByMM/MoveKananByMM,
+-    // dan moveDir masih 'U'/'D' sehingga hitungan rotasi tetap benar.
++    // pelan (MoveOvershootIfNeeded) terus sampai A0 HIGH di plat target atau
++    // limit A1/E-STOP. Tidak ada batas jarak rotasi. Sisi stepper SUDAH diset
++    // oleh MoveKiriByMM/MoveKananByMM, dan moveDir masih 'U'/'D' sehingga
++    // hitungan rotasi tetap benar.
+     MoveOvershootIfNeeded();
+     posisiBergerak = false;
+ 
+@@ -977,6 +1008,10 @@
+   sensorArrived = false;
+   sensorConfirmed = false;
+   a0HighLogged = false;
++  // Koreksi manual tetap memakai jarak yang diminta operator (mis. 1 mm),
++  // bukan mode pencarian plat.
++  a0MustLeaveStart = false;
++  a0LeftStart = true;
+   posisiBergerak = true;
+   if (arah > 0) { moveDir = 'U'; MoveKiriByMM(jarak); }
+   else          { moveDir = 'D'; MoveKananByMM(jarak); }

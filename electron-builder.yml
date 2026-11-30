@@ -1,0 +1,42 @@
+# Konfigurasi paket desktop ATG.
+#
+# Kenapa file ini ada padahal sebelumnya build dijalankan dengan flag CLI:
+# `dist/` adalah keluaran Vite SEKALIGUS nama default keluaran electron-builder.
+# Kalau output dibiarkan default, electron-builder memaketkan seluruh isi proyek
+# (termasuk installer lama dan folder release) ke dalam app.asar dan justru
+# TIDAK memasukkan hasil build Vite yang benar. Konfigurasi eksplisit di bawah
+# menjaga: output -> release/, dan isi paket hanya dist/ + electron/ +
+# package.json (+ node_modules produksi yang dihitung otomatis).
+appId: com.electron.atg-6-0
+productName: ATG-6.0
+
+directories:
+  output: release
+
+# Hanya ini yang masuk app.asar. node_modules produksi ditambahkan otomatis
+# oleh electron-builder berdasarkan "dependencies" di package.json.
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+
+# Nama berkas hasil unduhan. Sengaja TANPA nomor versi supaya operator selalu
+# memakai berkas yang sama saat mengirim ke lapangan.
+artifactName: ${productName}.${ext}
+
+nsis:
+  artifactName: ${productName}-Setup.${ext}
+  # oneClick + perMachine=false: pemasangan per pengguna, tidak perlu hak admin
+  # dan tidak memicu UAC. Ini yang membuat "Setup.exe tidak bisa dipasang"
+  # tidak terulang di komputer operator yang dibatasi.
+  oneClick: true
+  perMachine: false
+  allowToChangeInstallationDirectory: false
+
+linux:
+  target:
+    - AppImage
+
+win:
+  target:
+    - nsis
